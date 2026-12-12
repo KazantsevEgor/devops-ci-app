@@ -1,0 +1,85 @@
+name: Verify published GHCR image
+run-name: Verify GHCR ${{ inputs.verification_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      verification_id:
+        required: true
+        type: string
+      commit_sha:
+        required: true
+        type: string
+      excluded_sha:
+        required: true
+        type: string
+      second_excluded_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.tag }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [latest, sha]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pull and run the published image
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          TAG_MODE: ${{ matrix.tag }}
+          EXCLUDED_SHA: ${{ inputs.excluded_sha }}
+          SECOND_EXCLUDED_SHA: ${{ inputs.second_excluded_sha }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for sha in "$COMMIT_SHA" "$EXCLUDED_SHA" "$SECOND_EXCLUDED_SHA"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$COMMIT_SHA" == "$GITHUB_SHA" ]]
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          export DOCKER_CONFIG="$RUNNER_TEMP/verify-ghcr"
+          mkdir -p "$DOCKER_CONFIG"
+          tag="$COMMIT_SHA"
+          port=5002
+          if [[ "$TAG_MODE" == latest ]]; then
+            tag=latest
+            port=5001
+          fi
+          image="$registry:$tag"
+          if docker pull "$image"; then
+            echo "Registry access: anonymous"
+          else
+            printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            docker pull "$image"
+            echo "Registry access: Actions token (read only)"
+          fi
+          tag_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          echo "Image reference: $image"
+          echo "Image digest: ${tag_digest##*@}"
+          revision_source=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$image")
+          [[ "${revision_source,,}" == "https://github.com/${GITHUB_REPOSITORY,,}" ]]
+          bash scripts/smoke.sh "$image" "$port"
+
+          if [[ "$TAG_MODE" == sha ]]; then
+            for excluded in "$EXCLUDED_SHA" "$SECOND_EXCLUDED_SHA"; do
+              log="$RUNNER_TEMP/inspect-$excluded.txt"
+              if docker manifest inspect "$registry:$excluded" > "$log" 2>&1; then
+                echo "::error::Unexpected image published for PR commit $excluded"
+                exit 1
+              fi
+              if ! grep -qiE 'manifest unknown|no such manifest|manifest.*not found' "$log"; then
+                cat "$log"
+                echo "::error::Could not verify absence of the PR tag"
+                exit 1
+              fi
+              echo "PR tag absent: $excluded"
+            done
+          fi
